@@ -222,7 +222,7 @@ def main() -> None:
         axis_label="Department",
         legend_title="Status",
         destination=args.output / "status_by_department.png",
-        figsize=(13, 6),
+        figsize=(10, 6),
     )
 
     year_table = with_grand_total(year_pivot)
