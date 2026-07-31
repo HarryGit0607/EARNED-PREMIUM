@@ -1,7 +1,11 @@
 """Generate CR status distribution charts by CR-Year and by Department.
 
 Both charts are rendered with the same layout, palette and labelling so they can
-be placed side by side in a status deck.
+be placed side by side in a status deck. Each chart has three aligned bands:
+
+* all CRs per group, stacked by status;
+* open CRs only, on their own scale, so the small statuses are readable;
+* a count table, so every value is legible even when its bar segment is a sliver.
 """
 
 from __future__ import annotations
@@ -14,7 +18,9 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +40,8 @@ STATUS_ORDER = [
     "Pending at OICL",
     "Hold",
 ]
+CLOSED_STATUS = "Delivered"
+OPEN_STATUSES = [status for status in STATUS_ORDER if status != CLOSED_STATUS]
 
 STATUS_COLORS = {
     "Delivered": "#2E7D32",
@@ -44,8 +52,18 @@ STATUS_COLORS = {
     "Hold": "#78909C",
 }
 
+# Bar fills that are legible as a block are too light as small text on white.
+STATUS_TEXT_COLORS = {
+    **STATUS_COLORS,
+    "WIP": "#A57500",
+    "Hold": "#546E7A",
+}
+
 ACCENT = "#8C1D2C"  # legend/title accent, matches the existing report styling
-MIN_SEGMENT_LABEL = 4  # hide labels on slivers that cannot fit text
+BAR_WIDTH = 0.62
+# A segment shorter than this share of its panel cannot hold a readable number;
+# those values are read from the count table instead.
+MIN_LABEL_SHARE = 0.045
 
 
 def load_data(source: Path) -> pd.DataFrame:
@@ -66,14 +84,104 @@ def load_data(source: Path) -> pd.DataFrame:
 
 
 def build_pivot(df: pd.DataFrame, group_column: str, label_formatter=None) -> pd.DataFrame:
-    """Count CRs per group per status, ordered by total volume."""
+    """Count CRs per group per status."""
     group = df[group_column].fillna("Not specified").replace("", "Not specified")
     if label_formatter is not None:
         group = group.map(label_formatter)
 
     pivot = pd.crosstab(group, df[STATUS_COLUMN])
-    pivot = pivot.reindex(columns=STATUS_ORDER, fill_value=0)
-    return pivot
+    return pivot.reindex(columns=STATUS_ORDER, fill_value=0)
+
+
+def _style_panel(ax, ylabel: str, panel_title: str, xlim: tuple[float, float]) -> None:
+    ax.set_facecolor("white")
+    ax.set_xlim(*xlim)
+    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold", labelpad=8)
+    ax.set_title(panel_title, fontsize=10.5, fontweight="bold", color="#37474F", loc="left", pad=6)
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
+    ax.grid(axis="y", color="#E4E4E4", linewidth=0.7)
+    ax.set_axisbelow(True)
+    ax.set_xticks([])
+    ax.tick_params(axis="y", labelsize=8.5)
+    for side in ("top", "right", "bottom"):
+        ax.spines[side].set_visible(False)
+    ax.spines["left"].set_color("#BDBDBD")
+    # Anchors the one and two CR bars, which are barely thicker than a rule.
+    ax.axhline(0, color="#9E9E9E", linewidth=0.9, zorder=3)
+
+
+def _draw_stack(ax, positions, frame: pd.DataFrame, statuses: list[str], ymax: float) -> None:
+    """Stack one bar per group; label only the segments that can hold text."""
+    bottoms = np.zeros(len(frame))
+    for status in statuses:
+        values = frame[status].to_numpy()
+        # No edge line: a 1 CR segment is thinner than a stroke would be, and a
+        # white border wipes it off the bar entirely.
+        ax.bar(
+            positions,
+            values,
+            bottom=bottoms,
+            color=STATUS_COLORS[status],
+            width=BAR_WIDTH,
+            linewidth=0,
+            label=status,
+        )
+        for position, value, bottom in zip(positions, values, bottoms):
+            if value > 0 and value / ymax >= MIN_LABEL_SHARE:
+                ax.text(
+                    position,
+                    bottom + value / 2,
+                    f"{value:,}",
+                    ha="center",
+                    va="center",
+                    color="white",
+                    fontsize=8.5,
+                    fontweight="bold",
+                )
+        bottoms += values
+
+
+def _draw_count_table(ax, positions, pivot: pd.DataFrame, xlim, axis_label: str) -> None:
+    """Excel style data table under the panels, one column per bar."""
+    rows = STATUS_ORDER + ["Total"]
+    ax.set_xlim(*xlim)
+    ax.set_ylim(0, len(rows))
+    ax.set_facecolor("white")
+
+    for index in range(len(rows)):
+        if index % 2 == 0:
+            ax.axhspan(index, index + 1, color="#F5F5F5", zorder=0)
+
+    totals = pivot.sum(axis=1)
+    for row_index, row_name in enumerate(rows):
+        y = len(rows) - row_index - 0.5
+        values = totals if row_name == "Total" else pivot[row_name]
+        for position, value in zip(positions, values):
+            is_total = row_name == "Total"
+            ax.text(
+                position,
+                y,
+                f"{value:,}" if value else "-",
+                ha="center",
+                va="center",
+                fontsize=8.5,
+                fontweight="bold" if is_total else "normal",
+                color="#212121" if value else "#BDBDBD",
+            )
+
+    ax.set_yticks([len(rows) - index - 0.5 for index in range(len(rows))])
+    ax.set_yticklabels(rows, fontsize=8.5)
+    for label, row_name in zip(ax.get_yticklabels(), rows):
+        label.set_fontweight("bold")
+        label.set_color("#212121" if row_name == "Total" else STATUS_TEXT_COLORS[row_name])
+
+    ax.set_xticks(positions)
+    rotation = 30 if max(len(str(name)) for name in pivot.index) > 6 else 0
+    ax.set_xticklabels(pivot.index, fontsize=9.5, rotation=rotation, ha="right" if rotation else "center")
+    ax.set_xlabel(axis_label, fontsize=10.5, fontweight="bold", labelpad=8)
+    ax.tick_params(length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
 
 
 def plot_status_chart(
@@ -83,85 +191,90 @@ def plot_status_chart(
     axis_label: str,
     legend_title: str,
     destination: Path,
-    figsize: tuple[float, float],
+    figsize: tuple[float, float] = (13, 9.6),
 ) -> None:
-    fig, ax = plt.subplots(figsize=figsize, dpi=150)
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-
-    bottoms = [0.0] * len(pivot)
-    for status in STATUS_ORDER:
-        values = pivot[status].to_numpy()
-        bars = ax.bar(
-            pivot.index,
-            values,
-            bottom=bottoms,
-            color=STATUS_COLORS[status],
-            edgecolor="white",
-            linewidth=0.6,
-            width=0.62,
-            label=status,
-        )
-        for bar, value in zip(bars, values):
-            if value >= MIN_SEGMENT_LABEL:
-                ax.text(
-                    bar.get_x() + bar.get_width() / 2,
-                    bar.get_y() + bar.get_height() / 2,
-                    f"{value:,}",
-                    ha="center",
-                    va="center",
-                    color="white",
-                    fontsize=8.5,
-                    fontweight="bold",
-                )
-        bottoms = [b + v for b, v in zip(bottoms, values)]
-
+    positions = np.arange(len(pivot))
+    xlim = (-0.6, len(pivot) - 0.4)
     totals = pivot.sum(axis=1)
-    headroom = max(totals.max() * 0.02, 1)
-    for x, total in enumerate(totals):
-        ax.text(
-            x,
-            total + headroom,
+    open_totals = pivot[OPEN_STATUSES].sum(axis=1)
+
+    fig = plt.figure(figsize=figsize, dpi=150)
+    fig.patch.set_facecolor("white")
+    grid = fig.add_gridspec(
+        3,
+        1,
+        height_ratios=[2.0, 1.25, 0.16 * (len(STATUS_ORDER) + 1)],
+        hspace=0.22,
+        left=0.135,
+        right=0.845,
+        top=0.9,
+        bottom=0.11,
+    )
+    ax_all = fig.add_subplot(grid[0])
+    ax_open = fig.add_subplot(grid[1])
+    ax_table = fig.add_subplot(grid[2])
+
+    all_ymax = max(totals.max() * 1.16, 1)
+    _draw_stack(ax_all, positions, pivot, STATUS_ORDER, all_ymax)
+    _style_panel(ax_all, "No. of CRs", "All CRs", xlim)
+    ax_all.set_ylim(0, all_ymax)
+    for position, total in zip(positions, totals):
+        ax_all.text(
+            position,
+            total + all_ymax * 0.015,
             f"{total:,}",
             ha="center",
             va="bottom",
-            fontsize=9.5,
+            fontsize=9,
             fontweight="bold",
             color="#212121",
         )
 
-    ax.set_title(title, fontsize=15, fontweight="bold", color=ACCENT, pad=18, loc="left")
-    ax.text(
-        0,
-        1.015,
-        subtitle,
-        transform=ax.transAxes,
-        fontsize=9.5,
-        color="#5F6368",
-        va="bottom",
+    open_ymax = max(open_totals.max() * 1.22, 1)
+    _draw_stack(ax_open, positions, pivot[OPEN_STATUSES], OPEN_STATUSES, open_ymax)
+    _style_panel(
+        ax_open,
+        "Open CRs",
+        "Open CRs only, Delivered removed so the small statuses are readable"
+        "  ·  label = open CRs (share of that bar's total)",
+        xlim,
     )
-    ax.set_xlabel(axis_label, fontsize=10.5, fontweight="bold", labelpad=10)
-    ax.set_ylabel("No. of CRs", fontsize=10.5, fontweight="bold", labelpad=10)
-    ax.set_ylim(0, totals.max() * 1.14)
-    ax.yaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
-    ax.grid(axis="y", color="#E0E0E0", linewidth=0.7)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color("#BDBDBD")
+    ax_open.set_ylim(0, open_ymax)
+    for position, open_total, total in zip(positions, open_totals, totals):
+        if open_total == 0:
+            ax_open.text(
+                position,
+                open_ymax * 0.02,
+                "0",
+                ha="center",
+                va="bottom",
+                fontsize=8.5,
+                color="#9E9E9E",
+            )
+            continue
+        ax_open.text(
+            position,
+            open_total + open_ymax * 0.02,
+            f"{open_total:,}\n({open_total / total:.0%})",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            fontweight="bold",
+            color="#212121",
+            linespacing=1.25,
+        )
 
-    rotation = 30 if pivot.index.str.len().max() > 6 else 0
-    ax.tick_params(axis="x", labelrotation=rotation, labelsize=9.5)
-    if rotation:
-        for label in ax.get_xticklabels():
-            label.set_ha("right")
-    ax.tick_params(axis="y", labelsize=9)
+    _draw_count_table(ax_table, positions, pivot, xlim, axis_label)
 
-    legend = ax.legend(
+    fig.suptitle(title, fontsize=16, fontweight="bold", color=ACCENT, x=0.135, ha="left", y=0.975)
+    fig.text(0.135, 0.938, subtitle, fontsize=9.5, color="#5F6368", va="bottom")
+
+    handles = [Patch(facecolor=STATUS_COLORS[status], label=status) for status in STATUS_ORDER]
+    legend = fig.legend(
+        handles=handles,
         title=legend_title,
         loc="upper left",
-        bbox_to_anchor=(1.01, 1.0),
+        bbox_to_anchor=(0.855, 0.9),
         frameon=True,
         fontsize=9,
         title_fontsize=9.5,
@@ -172,15 +285,17 @@ def plot_status_chart(
     legend.get_frame().set_edgecolor("#BDBDBD")
 
     fig.text(
-        0.01,
-        0.01,
-        f"Total CRs: {int(totals.sum()):,}",
-        fontsize=8.5,
-        color="#5F6368",
+        0.855,
+        0.62,
+        f"Total CRs: {int(totals.sum()):,}\nDelivered: {int(pivot[CLOSED_STATUS].sum()):,}"
+        f"\nOpen: {int(open_totals.sum()):,}",
+        fontsize=9,
+        color="#37474F",
+        va="top",
     )
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(destination, bbox_inches="tight", facecolor=fig.get_facecolor())
+    fig.savefig(destination, facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
@@ -199,9 +314,7 @@ def main() -> None:
 
     df = load_data(args.source)
 
-    year_pivot = build_pivot(df, YEAR_COLUMN, lambda value: f"CR-20{value}")
-    year_pivot = year_pivot.sort_index()
-
+    year_pivot = build_pivot(df, YEAR_COLUMN, lambda value: f"CR-20{value}").sort_index()
     dept_pivot = build_pivot(df, DEPT_COLUMN)
     dept_pivot = dept_pivot.loc[dept_pivot.sum(axis=1).sort_values(ascending=False).index]
 
@@ -212,7 +325,6 @@ def main() -> None:
         axis_label="CR-Year",
         legend_title="Status",
         destination=args.output / "status_by_cr_year.png",
-        figsize=(10, 6),
     )
 
     plot_status_chart(
@@ -222,7 +334,6 @@ def main() -> None:
         axis_label="Department",
         legend_title="Status",
         destination=args.output / "status_by_department.png",
-        figsize=(10, 6),
     )
 
     year_table = with_grand_total(year_pivot)
