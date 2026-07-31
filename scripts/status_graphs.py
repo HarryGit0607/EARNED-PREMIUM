@@ -23,6 +23,8 @@ import pandas as pd
 from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
+from excel_report import build_workbook
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = REPO_ROOT / "data" / "cr_tracker.csv"
 DEFAULT_OUTPUT = REPO_ROOT / "output"
@@ -343,9 +345,15 @@ def main() -> None:
     year_table.to_csv(args.output / "status_by_cr_year.csv")
     dept_table.to_csv(args.output / "status_by_department.csv")
 
-    with pd.ExcelWriter(args.output / "cr_status_summary.xlsx") as writer:
-        year_table.to_excel(writer, sheet_name="Status by CR-Year")
-        dept_table.to_excel(writer, sheet_name="Status by Dept")
+    build_workbook(
+        args.output / "cr_status_summary.xlsx",
+        df=df,
+        year_pivot=year_pivot,
+        dept_pivot=dept_pivot,
+        statuses=STATUS_ORDER,
+        status_colors=STATUS_COLORS,
+        status_column=STATUS_COLUMN,
+    )
 
     print(f"Change requests analysed: {len(df):,}\n")
     print("Status by CR-Year\n")

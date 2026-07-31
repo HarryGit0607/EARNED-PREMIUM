@@ -33,11 +33,25 @@ Optional arguments:
 
 | File | Contents |
 | --- | --- |
+| `output/cr_status_summary.xlsx` | The full report: formatted tables, native Excel charts, source rows |
 | `output/status_by_cr_year.png` | Status distribution per CR-Year |
 | `output/status_by_department.png` | Status distribution per department |
 | `output/status_by_cr_year.csv` | Underlying counts with row/column totals |
 | `output/status_by_department.csv` | Underlying counts with row/column totals |
-| `output/cr_status_summary.xlsx` | Both tables as separate worksheets |
+
+### Workbook sheets
+
+| Sheet | Contents |
+| --- | --- |
+| `Summary` | Headline totals and the split across all six statuses |
+| `Status by CR-Year` | Count table plus an all-CRs and an open-CRs-only column chart |
+| `Status by Dept` | The same table and charts for departments |
+| `CR Data` | One row per CR behind the numbers, with filters and frozen headers |
+
+The workbook charts are native Excel charts built from the sheet ranges, not
+images, so colours, labels and chart type stay editable. Data labels are left off
+the all-CRs chart because Delivered dwarfs the other statuses and the labels
+collide; the table directly above each chart carries every count.
 
 Rows without a `Status` value are treated as empty tracker rows and excluded; the
 script fails loudly if the export contains a status value that is not in the
