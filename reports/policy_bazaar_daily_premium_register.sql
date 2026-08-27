@@ -3,7 +3,10 @@ SET DEFINE OFF;
 
 DECLARE 
 
- P_FM_DT     VARCHAR2(200) := '22/03/2026';
+-- Widen P_FM_DT for a catch-up run: rows whose premium-registration date
+-- belongs to an earlier day but which were committed after that day's mail
+-- went out are otherwise never reported by any run.
+ P_FM_DT     VARCHAR2(200) := TO_CHAR(SYSDATE-1, 'dd/mm/rrrr');
  P_TO_DT     VARCHAR2(200) := TO_CHAR(SYSDATE-1, 'dd/mm/rrrr');
      
  EOL              CONSTANT STRING(2) := CHR(13) || CHR(10);
@@ -18,7 +21,6 @@ DECLARE
  M_MSG_SUBJECT_TEMPLATE PCOM_ADM_MAIL_TEMPLATE.XAMT_MAIL_BODY%TYPE;
  M_MSG_BODY_TEMPLATE VARCHAR2(31000);
 
- L_CURSOR     NUMBER := DBMS_SQL.OPEN_CURSOR();      
  M_SQL        VARCHAR2(31000);
  P_ENCLOSETEXTBY VARCHAR2(1) := '"';
  P_HEADING_YN VARCHAR2(1):= 'Y';
@@ -51,6 +53,9 @@ DECLARE
  M_SMTP_SENDER  VARCHAR2 (100) ;
  M_SMTP_UID     VARCHAR2 (100) ;
   V_RETURN       NUMBER;
+ M_EXPECTED_ROWS NUMBER := 0;
+ M_FILE_ROWS     NUMBER := 0;
+ M_RUN_NOTE      VARCHAR2(4000);
 
    CURSOR C_PARA
    IS
@@ -101,8 +106,17 @@ M_FMDT:= TO_CHAR(TO_DATE(P_TO_DT, 'DD/MM/RRRR'), 'DD-MON-RRRR');
     
   FOR I IN (SELECT * FROM PCOM_ADM_EMAIL_RECP WHERE XAER_SYS_ID = M_XAMT_SYS_ID)
  LOOP
-   M_TO_EMAIL := I.XAER_MAIL_TO;
-   M_CC_EMAIL := I.XAER_OTHERS_CC_ADD; 
+   IF I.XAER_MAIL_TO IS NOT NULL THEN
+      M_TO_EMAIL := M_TO_EMAIL
+                 || CASE WHEN M_TO_EMAIL IS NOT NULL THEN ',' END
+                 || I.XAER_MAIL_TO;
+   END IF;
+
+   IF I.XAER_OTHERS_CC_ADD IS NOT NULL THEN
+      M_CC_EMAIL := M_CC_EMAIL
+                 || CASE WHEN M_CC_EMAIL IS NOT NULL THEN ',' END
+                 || I.XAER_OTHERS_CC_ADD;
+   END IF;
 
   END LOOP;
 
@@ -129,7 +143,7 @@ base_rows AS (
         b.PS_PREM_RECP_DT AS q1_coll_dt,
         b.PS_PREM_RECP_NO AS q1_coll_no,
         b.PS_ASSR_CODE AS q1_assur_code,
-        b.PS_ASSR_NAME AS q1_assr_name,
+        TRANSLATE(b.PS_ASSR_NAME, CHR(13) || CHR(10) || CHR(9) || CHR(34), ''   '' || CHR(39)) AS q1_assr_name,
         NVL(TRUNC(b.PS_PREM_REGD_DT), TRUNC(b.PS_ISSUE_DT)) AS q1_day,
         b.PS_PROD_CODE AS q1_prod_code,
         CASE
@@ -163,11 +177,14 @@ base_rows AS (
         h.POLH_APPR_MAC_NAME AS q1_appr_mac_name,
         h.POLH_FLEX_10 AS q1_breakin,
         DECODE(h.POLH_STS, ''E'', ''Endorsed'', ''C'', ''Cancelled'', ''N'', ''Newly Issued'', ''R'', ''Renewal'', NULL) AS q1_status,
-        h.POLH_REMARKS AS q1_status_remarks,
+        -- CR/LF and the CSV enclosing quote are stripped here: FN_DUMP_CSV
+        -- encloses text by " but does not escape either, so raw user remarks
+        -- merge a row into its neighbour when the file is opened.
+        TRANSLATE(h.POLH_REMARKS, CHR(13) || CHR(10) || CHR(9) || CHR(34), ''   '' || CHR(39)) AS q1_status_remarks,
         h.POLH_APPR_MAC_ADDRESS AS q1_appr_mac_address,
-        TO_DATE(b.PS_END_EFF_FM_DT) - TO_DATE(b.PS_END_DT) AS q1_no_of_days
+        TRUNC(b.PS_END_EFF_FM_DT) - TRUNC(b.PS_END_DT) AS q1_no_of_days
     FROM PGIS_PREM_SUMM b
-    JOIN PGITH_POLICY h
+    LEFT JOIN PGITH_POLICY h
       ON h.POLH_SYS_ID     = b.PS_POL_SYS_ID
      AND h.POLH_END_NO_IDX = b.PS_END_NO_IDX
      AND h.POLH_END_SR_NO  = b.PS_END_SR_NO
@@ -177,14 +194,12 @@ base_rows AS (
       AND b.PS_CLASS_CODE >= ''11''
       AND b.PS_CLASS_CODE <= ''48''
       AND b.PS_DIVN_CODE BETWEEN ''10000'' AND ''60000''
-      AND b.PS_PROD_CODE >= ''0''
-      AND b.PS_PROD_CODE <= ''ZZZZZZZZZ''
-      AND b.PS_CUST_CODE >= ''0''
-      AND b.PS_CUST_CODE <= ''ZZZZZZZZZ''
-      -- Range form is logically identical to TRUNC(NVL(...)) = TRUNC(SYSDATE)-1
-      -- but stays SARGable / index-friendly.
-      AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) >= TRUNC(SYSDATE) - 1
-      AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) <  TRUNC(SYSDATE) 
+      -- The PS_PROD_CODE / PS_CUST_CODE ''0''..''ZZZZZZZZZ'' ranges that used to
+      -- sit here were intended as "accept everything" but dropped every row
+      -- with a NULL product or customer code, plus any lower-case code
+      -- (''a'' sorts above ''Z'').
+      AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) >= TRUNC(TO_DATE(P_FM_DT, ''DD/MM/RRRR''))
+      AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) <  TRUNC(TO_DATE(P_TO_DT, ''DD/MM/RRRR'')) + 1
       AND EXISTS (
           SELECT 1
           FROM PGIM_LIVE_STATUS
@@ -578,9 +593,9 @@ SELECT
     bp.src_code AS SRC_CODE,
     bp.cust_code AS CUST_CODE,
     bp.bus_type AS BUS_TYPE,
-    c.q1_od_prem AS Q1_OD_PREM,
-    c.q1_tp_prem AS Q1_TP_PREM,
-    c.q1_prd_prem_amt AS Q1_PRD_PREM_AMT,
+    NVL(c.q1_od_prem, 0) AS Q1_OD_PREM,
+    NVL(c.q1_tp_prem, 0) AS Q1_TP_PREM,
+    NVL(c.q1_prd_prem_amt, 0) AS Q1_PRD_PREM_AMT,
     bp.polh_tpa_code || '' - '' || hist_tpa.CUST_NAME AS Q1_TPA_NAME,
     bp.polh_cust_code || '' -  '' || hist_cust.CUST_NAME AS Q1_CUST_NAME,
     bp.q1_cr_uid AS Q1_CR_UID,
@@ -597,7 +612,10 @@ SELECT
     nd.nil_disc_pct AS "Nil Disc %",
     nd.nil_disc_amt AS "Nil Disc Amount"
 FROM base_rows bp
-JOIN prem_by_cover c
+-- Outer join: policies and endorsements with no PGIS_PREM_SUMM_CVRTYPE detail
+-- (non-financial endorsements, zero-premium endorsements, cancellations) must
+-- still be reported, with zero premium, instead of vanishing from the file.
+LEFT JOIN prem_by_cover c
   ON c.cvr_pol_sys_id = bp.q1_pol_sys_id
  AND c.cvr_end_no_idx = bp.q1_end_no_idx
  AND c.cvr_end_sr_no  = bp.q1_end_sr_no
@@ -670,8 +688,61 @@ ORDER BY
      P_HEADING_YN => P_HEADING_YN,
      P_ZIP_YN => P_ZIP_YN
     );
-      
-          
+
+  -- FN_DUMP_CSV reports failure through its return value rather than by
+  -- raising, so a write error part way through the file (a line longer than
+  -- the max_linesize it opened the file with, a full filesystem) used to reach
+  -- the recipients as a silently short attachment. Count both sides and say so
+  -- in the mail rather than leaving the users to spot the gap.
+  BEGIN
+     EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM (' || M_SQL || ')'
+        INTO M_EXPECTED_ROWS;
+  EXCEPTION
+     WHEN OTHERS THEN
+        M_EXPECTED_ROWS := -1;
+  END;
+
+  IF P_ZIP_YN = 'N' THEN
+     BEGIN
+        M_FILE_HANDLE := UTL_FILE.FOPEN(M_FILE_DIR, M_FILE_NAME1, 'R', M_BUFFER_SIZE);
+        LOOP
+           BEGIN
+              UTL_FILE.GET_LINE(M_FILE_HANDLE, M_BUFFER, 32766);
+              M_FILE_ROWS := M_FILE_ROWS + 1;
+           EXCEPTION
+              WHEN NO_DATA_FOUND THEN
+                 EXIT;
+           END;
+        END LOOP;
+        UTL_FILE.FCLOSE(M_FILE_HANDLE);
+
+        IF P_HEADING_YN = 'Y' AND M_FILE_ROWS > 0 THEN
+           M_FILE_ROWS := M_FILE_ROWS - 1;
+        END IF;
+     EXCEPTION
+        WHEN OTHERS THEN
+           IF UTL_FILE.IS_OPEN(M_FILE_HANDLE) THEN
+              UTL_FILE.FCLOSE(M_FILE_HANDLE);
+           END IF;
+           M_FILE_ROWS := -1;
+     END;
+  ELSE
+     M_FILE_ROWS := -1;
+  END IF;
+
+  M_RUN_NOTE := 'Period ' || P_FM_DT || ' to ' || P_TO_DT
+             || '. Rows selected: ' || M_EXPECTED_ROWS
+             || '. Rows written to ' || M_FILE_NAME1 || ': ' || M_FILE_ROWS
+             || '. FN_DUMP_CSV status: ' || NVL(TO_CHAR(V_RETURN), 'NULL') || '.';
+
+  IF M_EXPECTED_ROWS >= 0 AND M_FILE_ROWS >= 0
+     AND M_EXPECTED_ROWS <> M_FILE_ROWS THEN
+     M_RUN_NOTE := M_RUN_NOTE
+                || ' WARNING: the attachment is missing '
+                || (M_EXPECTED_ROWS - M_FILE_ROWS)
+                || ' row(s). Please report this before using the file.';
+  END IF;
+
     M_MSG_SUBJECT := M_MSG_SUBJECT_TEMPLATE  ;
 
 --M_MSG_SUBJECT := 'BANDHAN_BANK_MIS_REPORT '||  M_FMDT  ;
@@ -687,7 +758,7 @@ ORDER BY
   <p>Insurance is the subject matter of solicitation. IRDA Reg. No. 556</p>  
 <p></p> </html>';*/
 
-                M_MSG_BODY:= M_MSG_BODY || '</table>' || M_MSG_BODY_TEMPLATE ||'</body></html>';
+                M_MSG_BODY:= M_MSG_BODY_TEMPLATE || '<p>' || M_RUN_NOTE || '</p>';
 
  BEGIN
  ERRORSTATUS := SENDMAILJPKG.SENDMAIL(
@@ -714,8 +785,11 @@ ORDER BY
            M_CC_EMAIL      ,
            M_BCC_EMAIL   ,
            M_MOBILE_NOS ,
-           1,
-           ERRORMESSAGE);
+           CASE WHEN M_EXPECTED_ROWS >= 0 AND M_FILE_ROWS >= 0
+                 AND M_EXPECTED_ROWS <> M_FILE_ROWS
+                THEN 0 ELSE 1 END,
+           ERRORMESSAGE || ' SENDMAIL status: ' || NVL(TO_CHAR(ERRORSTATUS), 'NULL')
+                        || '. ' || M_RUN_NOTE);
 
 
  EXCEPTION
@@ -733,6 +807,25 @@ ORDER BY
            0,
            ERRORMESSAGE);
  END;
+
+ EXCEPTION
+ WHEN OTHERS THEN
+    -- Anything that fails before the mail block (the extract, the CSV dump)
+    -- previously left only a line in the spool file that nobody reads, so a
+    -- day with no mail at all looked the same as a day with no business.
+    PCOM_MAIL_MATRIX.PR_ERR_EMAIL_SMS(M_XAMT_SYS_ID,
+     P_POL_SYS_ID    ,
+     P_CLM_SYS_ID    ,
+     P_SETL_SYS_ID   ,
+     P_TD_SYS_ID     ,
+     P_CSURD_SYS_ID  ,
+     M_TO_EMAIL       ,
+     M_CC_EMAIL      ,
+     M_BCC_EMAIL   ,
+     M_MOBILE_NOS ,
+     0,
+     'POLICY_BAZAR daily premium register failed: ' || SQLERRM);
+    RAISE;
  END  ; 
 /
  

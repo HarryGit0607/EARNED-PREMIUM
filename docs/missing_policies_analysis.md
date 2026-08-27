@@ -303,6 +303,38 @@ These do not drop rows, but they affect what users see and how the job behaves.
 
 ---
 
+## What has already been changed in `reports/policy_bazaar_daily_premium_register.sql`
+
+Only the changes that cannot alter an existing row's values have been applied.
+Everything that needs a business decision (A4, A7) is left alone.
+
+| Change | Cause addressed |
+| --- | --- |
+| `JOIN prem_by_cover` -> `LEFT JOIN`, amounts wrapped in `NVL(..., 0)` | A1 |
+| `JOIN PGITH_POLICY` -> `LEFT JOIN` | A2 |
+| `PS_PROD_CODE` / `PS_CUST_CODE` "accept everything" ranges removed | A3 |
+| Date window driven by `P_FM_DT` / `P_TO_DT`, both defaulting to yesterday | A6 |
+| `POLH_REMARKS` and `PS_ASSR_NAME` stripped of CR, LF, TAB and `"` | B1 |
+| Selected-row count compared with lines actually written to the CSV, result stated in the mail body and in the `PR_ERR_EMAIL_SMS` log | B3 |
+| Both recipient loops accumulate addresses instead of keeping only the last row | C |
+| Mail body no longer starts with a stray `</table>` | C |
+| `TO_DATE(<date column>)` replaced with `TRUNC(...)` for `Q1_NO_OF_DAYS` | C |
+| Unused `DBMS_SQL.OPEN_CURSOR` removed | C |
+| Outer `EXCEPTION WHEN OTHERS` added so a failed extract is logged, then re-raised | C |
+
+Because the window is now parameterised, a catch-up run is just a matter of
+setting `P_FM_DT` back a few days (it will re-send the intervening days'
+policies in one file). The file name still comes from `P_TO_DT`.
+
+Two things still need checking on the database, because they live inside
+objects not in this repository:
+
+1. the `max_linesize` argument of the `UTL_FILE.FOPEN` call inside
+   `FN_DUMP_CSV` (B2) - it must be `32767`, not the 1024 default;
+2. whether `FN_DUMP_CSV` doubles embedded `"` characters (B1) - the sanitising
+   added here covers the two worst columns, but any other text column could
+   carry one.
+
 ## Recommended order of work
 
 1. Run `01_missing_policy_trace.sql` on the client's list of missing
