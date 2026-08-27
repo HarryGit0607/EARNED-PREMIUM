@@ -3,9 +3,9 @@ SET DEFINE OFF;
 
 DECLARE 
 
--- Widen P_FM_DT for a catch-up run: rows whose premium-registration date
--- belongs to an earlier day but which were committed after that day's mail
--- went out are otherwise never reported by any run.
+-- Set P_FM_DT back a few days for a catch-up run: rows dated to an earlier day
+-- but committed after that day's mail went out are not picked up by any other
+-- run. P_TO_DT also names the file.
  P_FM_DT     VARCHAR2(200) := TO_CHAR(SYSDATE-1, 'dd/mm/rrrr');
  P_TO_DT     VARCHAR2(200) := TO_CHAR(SYSDATE-1, 'dd/mm/rrrr');
      
@@ -194,10 +194,8 @@ base_rows AS (
       AND b.PS_CLASS_CODE >= ''11''
       AND b.PS_CLASS_CODE <= ''48''
       AND b.PS_DIVN_CODE BETWEEN ''10000'' AND ''60000''
-      -- The PS_PROD_CODE / PS_CUST_CODE ''0''..''ZZZZZZZZZ'' ranges that used to
-      -- sit here were intended as "accept everything" but dropped every row
-      -- with a NULL product or customer code, plus any lower-case code
-      -- (''a'' sorts above ''Z'').
+      -- Any code range added here must tolerate NULLs, or rows with no product
+      -- or customer code silently leave the report.
       AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) >= TRUNC(TO_DATE(P_FM_DT, ''DD/MM/RRRR''))
       AND NVL(b.PS_PREM_REGD_DT, b.PS_ISSUE_DT) <  TRUNC(TO_DATE(P_TO_DT, ''DD/MM/RRRR'')) + 1
       AND EXISTS (
@@ -612,9 +610,8 @@ SELECT
     nd.nil_disc_pct AS "Nil Disc %",
     nd.nil_disc_amt AS "Nil Disc Amount"
 FROM base_rows bp
--- Outer join: policies and endorsements with no PGIS_PREM_SUMM_CVRTYPE detail
--- (non-financial endorsements, zero-premium endorsements, cancellations) must
--- still be reported, with zero premium, instead of vanishing from the file.
+-- Endorsements with no PGIS_PREM_SUMM_CVRTYPE detail (non-financial, zero
+-- premium, cancellations) are still reportable, with zero premium.
 LEFT JOIN prem_by_cover c
   ON c.cvr_pol_sys_id = bp.q1_pol_sys_id
  AND c.cvr_end_no_idx = bp.q1_end_no_idx
@@ -689,11 +686,10 @@ ORDER BY
      P_ZIP_YN => P_ZIP_YN
     );
 
-  -- FN_DUMP_CSV reports failure through its return value rather than by
-  -- raising, so a write error part way through the file (a line longer than
-  -- the max_linesize it opened the file with, a full filesystem) used to reach
-  -- the recipients as a silently short attachment. Count both sides and say so
-  -- in the mail rather than leaving the users to spot the gap.
+  -- FN_DUMP_CSV signals failure through its return value, not by raising, so a
+  -- write error part way through the file (a line longer than the max_linesize
+  -- it opened the file with, a full filesystem) is only detectable by counting
+  -- what reached the file.
   BEGIN
      EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM (' || M_SQL || ')'
         INTO M_EXPECTED_ROWS;
@@ -810,9 +806,9 @@ ORDER BY
 
  EXCEPTION
  WHEN OTHERS THEN
-    -- Anything that fails before the mail block (the extract, the CSV dump)
-    -- previously left only a line in the spool file that nobody reads, so a
-    -- day with no mail at all looked the same as a day with no business.
+    -- A failure before the mail block (the extract, the CSV dump) sends no mail
+    -- at all, which is indistinguishable from a day with no business unless it
+    -- is logged here.
     PCOM_MAIL_MATRIX.PR_ERR_EMAIL_SMS(M_XAMT_SYS_ID,
      P_POL_SYS_ID    ,
      P_CLM_SYS_ID    ,
